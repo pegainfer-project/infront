@@ -1,7 +1,6 @@
 [advisories]
 ignore = [
   { id = "RUSTSEC-2024-0436", reason = "unmaintained, no vulnerability; paste is a proc macro, compile time only" },
-  { id = "RUSTSEC-2026-0249", reason = "unmaintained, no vulnerability; smartstring backs serde-json-fmt in vllm-chat" },
   { id = "RUSTSEC-2026-0543", reason = "unmaintained, no vulnerability; chrono is pulled in by vllm-chat" },
 ]
 yanked = "deny"
