@@ -32,10 +32,10 @@ zeromq = { git = "https://github.com/zeromq/zmq.rs", rev = "67dcba97559ebe8e8206
 ] }
 
 # vLLM's Rust frontend. Keep every crate on the same rev.
-vllm-chat = { git = "https://github.com/vllm-project/vllm.git", rev = "0bf9c07376a4091627e6cb50dd85464361db452c" }
-vllm-engine-core-client = { git = "https://github.com/vllm-project/vllm.git", rev = "0bf9c07376a4091627e6cb50dd85464361db452c" }
-vllm-server = { git = "https://github.com/vllm-project/vllm.git", rev = "0bf9c07376a4091627e6cb50dd85464361db452c" }
-vllm-text = { git = "https://github.com/vllm-project/vllm.git", rev = "0bf9c07376a4091627e6cb50dd85464361db452c" }
+vllm-chat = { git = "https://github.com/vllm-project/vllm.git", rev = "6e6d799e0a9345a298d10ce4d6cddb8fd3e9aff2" }
+vllm-engine-core-client = { git = "https://github.com/vllm-project/vllm.git", rev = "6e6d799e0a9345a298d10ce4d6cddb8fd3e9aff2" }
+vllm-server = { git = "https://github.com/vllm-project/vllm.git", rev = "6e6d799e0a9345a298d10ce4d6cddb8fd3e9aff2" }
+vllm-text = { git = "https://github.com/vllm-project/vllm.git", rev = "6e6d799e0a9345a298d10ce4d6cddb8fd3e9aff2" }
 
 # Mirrors vllm/rust/Cargo.toml: partial matching and match-time options for
 # vllm-parser's `hf` parser until released upstream.

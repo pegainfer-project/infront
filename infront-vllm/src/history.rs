@@ -404,6 +404,7 @@ pub(crate) mod tests {
 
     use vllm_chat::ChatRenderer;
     use vllm_chat::RenderedPrompt;
+    use vllm_text::tokenizer::AddedTokens;
     use vllm_text::tokenizer::Tokenizer;
 
     use super::*;
@@ -456,11 +457,13 @@ pub(crate) mod tests {
     struct Words;
 
     impl Tokenizer for Words {
-        fn encode(&self, text: &str, _: bool) -> vllm_text::tokenizer::Result<Vec<u32>> {
+        fn encode_with(
+            &self,
+            text: &str,
+            _: bool,
+            _: AddedTokens,
+        ) -> vllm_text::tokenizer::Result<Vec<u32>> {
             Ok(text.split_whitespace().map(|w| w.len() as u32).collect())
-        }
-        fn encode_ordinary(&self, text: &str) -> vllm_text::tokenizer::Result<Vec<u32>> {
-            self.encode(text, false)
         }
         fn decode(&self, _: &[u32], _: bool) -> vllm_text::tokenizer::Result<String> {
             unimplemented!()

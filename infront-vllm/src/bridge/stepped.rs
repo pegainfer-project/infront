@@ -1,7 +1,9 @@
 //! The vLLM EngineCore bridge for step-driven engines.
 //!
-//! Translates each [`StepOutputs`] message 1:1 into one `EngineCoreOutputs`:
-//! the scheduler already batched the step, and each
+//! Translates each [`StepOutputs`] message into `EngineCoreOutputs` (one batch
+//! when every sample logprobs payload shares a width, split by width when a
+//! step mixes widths, since the wire packs a batch's sample logprobs into one
+//! 2D array): the scheduler already batched the step, and each
 //! [`RequestUpdate`] is already the per-request fold. Wall-clock timestamps
 //! for the wire are rendered from the contract's monotonic `Instant`s against
 //! a per-bridge anchor.
@@ -224,8 +226,7 @@ impl SteppedEngineBridge {
             vllm_engine_core_client::protocol::output::EngineCoreOutputs,
         >,
     ) -> Result<()> {
-        let mut outputs: Vec<EngineCoreOutput> = Vec::with_capacity(step.updates.len());
-        let mut finished_requests: BTreeSet<String> = BTreeSet::new();
+        let mut batches: Vec<(Option<usize>, Vec<EngineCoreOutput>, BTreeSet<String>)> = Vec::new();
         for update in step.updates {
             // No stream entry means the request was aborted or already
             // finished; late updates (including retire-window drop bombs) are
@@ -235,28 +236,70 @@ impl SteppedEngineBridge {
             };
             let id = update.id;
             let (output, terminated) = reduce_update(state, update, anchor);
-            if let Some(output) = output {
-                outputs.push(output);
-            }
-            if terminated {
+            let finished = terminated.then(|| {
                 let state = streams.remove(&id).expect("terminated stream present");
                 names.remove(&state.request_id);
-                finished_requests.insert(state.request_id);
+                state.request_id
+            });
+            let Some(output) = output else {
+                debug_assert!(
+                    finished.is_none(),
+                    "terminated update always emits an output"
+                );
+                continue;
+            };
+            let width = sample_logprobs_width(&output);
+            // Upstream packs a batch's sample logprobs into one rectangular
+            // array, so outputs with different widths travel in separate
+            // batches; outputs without sample logprobs ride in the first.
+            let slot = match width {
+                None => batches.first_mut(),
+                Some(w) => batches
+                    .iter_mut()
+                    .find(|(batch_width, _, _)| *batch_width == Some(w) || batch_width.is_none()),
+            };
+            if let Some((batch_width, outputs, finished_requests)) = slot {
+                if batch_width.is_none() {
+                    *batch_width = width;
+                }
+                outputs.push(output);
+                if let Some(request_id) = finished {
+                    finished_requests.insert(request_id);
+                }
+            } else {
+                batches.push((width, vec![output], finished.into_iter().collect()));
             }
         }
 
-        send_outputs(
-            output_tx,
-            RequestBatchOutputs {
-                engine_index: self.engine_index,
-                outputs,
-                finished_requests: (!finished_requests.is_empty()).then_some(finished_requests),
-                scheduler_stats: Some(Box::new(self.stats(tracker))),
-                timestamp: now_secs_f64(),
-                weight_version: None,
-            }
-            .into(),
-        )
+        let timestamp = now_secs_f64();
+        let mut stats = Some(Box::new(self.stats(tracker)));
+        if batches.is_empty() {
+            return send_outputs(
+                output_tx,
+                RequestBatchOutputs {
+                    engine_index: self.engine_index,
+                    scheduler_stats: stats,
+                    timestamp,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        for (_, outputs, finished_requests) in batches {
+            send_outputs(
+                output_tx,
+                RequestBatchOutputs {
+                    engine_index: self.engine_index,
+                    outputs,
+                    finished_requests: (!finished_requests.is_empty()).then_some(finished_requests),
+                    scheduler_stats: stats.take(),
+                    timestamp,
+                    weight_version: None,
+                }
+                .into(),
+            )?;
+        }
+        Ok(())
     }
 
     fn handle_message(
@@ -381,6 +424,19 @@ impl SteppedEngineBridge {
         names.insert(request_id.clone(), control.id());
         streams.insert(control.id(), SteppedStream::new(request_id, control));
         Ok(())
+    }
+}
+
+/// Column width of an output's sample logprobs, when it carries rows.
+fn sample_logprobs_width(output: &EngineCoreOutput) -> Option<usize> {
+    match output.new_logprobs.as_ref()? {
+        MaybeWireLogprobs::Direct(logprobs) => logprobs
+            .positions
+            .first()
+            .map(|position| position.entries.len()),
+        MaybeWireLogprobs::Wire(wire) => (wire.token_ranks.shape.first().copied().unwrap_or(0) > 0)
+            .then(|| wire.logprob_token_ids.shape.get(1).copied())
+            .flatten(),
     }
 }
 
@@ -874,5 +930,95 @@ mod tests {
         assert_eq!(output.new_token_ids, vec![2]);
         assert_eq!(output.finish_reason, Some(EngineCoreFinishReason::Stop));
         assert_eq!(output.stop_reason, None);
+    }
+
+    #[test]
+    fn mixed_sample_logprob_widths_split_into_encodable_batches() {
+        let (handle, _backend) = scheduler_pair();
+        let plain = handle.submit(request());
+        let narrow = handle.submit(request());
+        let wide = handle.submit(request());
+        let mut streams = HashMap::from([
+            (plain.id(), SteppedStream::new("plain".into(), plain)),
+            (narrow.id(), SteppedStream::new("narrow".into(), narrow)),
+            (wide.id(), SteppedStream::new("wide".into(), wide)),
+        ]);
+        let mut names: HashMap<String, RequestId> = streams
+            .iter()
+            .map(|(&id, stream)| (stream.request_id.clone(), id))
+            .collect();
+
+        let update_for = |name: &str, token: u32, logprob: Option<TokenLogprob>| {
+            let id = names[name];
+            let mut update = infront_engine::testing::empty_update(id);
+            update.tokens = vec![token];
+            update.logprobs = vec![logprob];
+            update.terminal = Some(Terminal::Finished {
+                reason: FinishReason::Length,
+                prompt_tokens: 2,
+                completion_tokens: 1,
+            });
+            update
+        };
+        let step = StepOutputs {
+            updates: vec![
+                update_for("plain", 1, None),
+                update_for(
+                    "narrow",
+                    2,
+                    Some(TokenLogprob {
+                        rank: 1,
+                        logprob: -0.1,
+                        top_logprobs: Vec::new(),
+                    }),
+                ),
+                update_for(
+                    "wide",
+                    3,
+                    Some(TokenLogprob {
+                        rank: 1,
+                        logprob: -0.2,
+                        top_logprobs: vec![(4, -0.5), (5, -1.0)],
+                    }),
+                ),
+            ],
+        };
+
+        let bridge = bridge(handle);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut tracker = StatsTracker::default();
+        bridge
+            .dispatch_step(
+                step,
+                &UnixAnchor::now(),
+                &mut streams,
+                &mut names,
+                &mut tracker,
+                &tx,
+            )
+            .unwrap();
+
+        let mut decoded_ids = Vec::new();
+        let mut stats_batches = 0;
+        while let Ok(batch) = rx.try_recv() {
+            let frames = batch
+                .into_frames(usize::MAX)
+                .expect("every split batch encodes packed_logprobs");
+            let EngineCoreOutputs::RequestBatch(roundtripped) =
+                EngineCoreOutputs::from_frames(&frames).expect("every split batch decodes")
+            else {
+                panic!("expected a request batch");
+            };
+            if roundtripped.scheduler_stats.is_some() {
+                stats_batches += 1;
+            }
+            let finished = roundtripped.finished_requests.unwrap_or_default();
+            for output in roundtripped.outputs {
+                assert!(finished.contains(&output.request_id));
+                decoded_ids.push(output.request_id);
+            }
+        }
+        assert_eq!(stats_batches, 1, "scheduler stats are published once");
+        assert_eq!(decoded_ids, vec!["plain", "narrow", "wide"]);
     }
 }
