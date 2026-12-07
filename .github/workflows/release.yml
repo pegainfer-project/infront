@@ -1,0 +1,148 @@
+name: Release
+
+# A tag `vX.Y.Z` on main builds the `infront` Python wheel (abi3, manylinux
+# 2.28) for Linux x86_64 and aarch64, verifies each wheel in a clean venv with
+# the Python unit and end-to-end echo-server tests, publishes a GitHub release
+# with the wheels, SHA256SUMS, and build provenance, and publishes to PyPI via
+# trusted publishing (OIDC, `pypi` environment). Pull requests touching this
+# workflow or `infront-py/**` run the wheel build and verification without
+# publishing.
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "infront-py/**"
+      - "scripts/check_wheel.sh"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    name: Wheel ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            protoc_arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            protoc_arch: aarch_64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: infront-py
+          manylinux: "2_28"
+          maturin-version: v1.14.1
+          args: --release --strip --locked --out ../wheels
+          before-script-linux: |
+            dnf install -y openssl-devel unzip
+            curl -fsSL -o /tmp/protoc.zip \
+              "https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-linux-${{ matrix.protoc_arch }}.zip"
+            unzip -qo /tmp/protoc.zip -d /usr/local
+            rm -f /tmp/protoc.zip
+
+      - name: Check wheel
+        run: |
+          set -euo pipefail
+          version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match workspace version $version"
+            exit 1
+          fi
+          scripts/check_wheel.sh "$version" wheels/*.whl
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.arch }}
+          path: wheels/*.whl
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    name: GitHub Release
+    if: github.ref_type == 'tag'
+    needs: [wheel]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum *.whl >SHA256SUMS
+          sha256sum -c SHA256SUMS
+          ls -la
+
+      - uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: dist/*.whl
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=${GITHUB_REF_NAME#v}
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::release $GITHUB_REF_NAME exists; delete it and the tag to republish"
+            exit 1
+          fi
+          cat >notes.md <<EOF
+          Python wheels for Linux x86_64 and aarch64 (Python 3.10+, \`abi3\`, manylinux 2.28):
+
+              pip install infront==$version
+          EOF
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "infront $version" \
+            --notes-file notes.md \
+            --generate-notes
+
+  pypi:
+    name: PyPI
+    if: github.ref_type == 'tag'
+    needs: [publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-*
+          path: wheels
+          merge-multiple: true
+
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: wheels/

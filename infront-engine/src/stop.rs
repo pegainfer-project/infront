@@ -35,6 +35,12 @@ impl StopPolicy {
         self.eos
     }
 
+    /// Sorted and deduplicated explicit stop token IDs.
+    #[must_use]
+    pub fn token_ids(&self) -> &[u32] {
+        &self.token_ids
+    }
+
     /// Build a policy from wire-provided stop IDs.
     ///
     /// Normalization happens once at the request boundary. Internal copies can

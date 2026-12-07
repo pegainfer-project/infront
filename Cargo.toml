@@ -1,5 +1,5 @@
 [workspace]
-members = ["infront-engine", "infront-vllm", "xtask"]
+members = ["infront-engine", "infront-py", "infront-vllm", "xtask"]
 resolver = "3"
 
 [workspace.package]
@@ -10,6 +10,7 @@ version = "0.1.0"
 
 [workspace.dependencies]
 infront-engine = { path = "infront-engine" }
+infront-vllm = { path = "infront-vllm" }
 
 anyhow = "1.0"
 axum = "0.8"

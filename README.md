@@ -25,6 +25,7 @@ and tooling that talk to vLLM talk to an infront engine unchanged.
 | -- | -- |
 | [`infront-engine`](./infront-engine) | The contract. `Scheduler`, `RequestLedger`, `Request` / `StepOutputs`, `SchedulerMetrics`, `Engine`. No HTTP, no CUDA, no wire format. |
 | [`infront-vllm`](./infront-vllm) | Serves an `Engine` behind vLLM's Rust frontend. |
+| [`infront-py`](./infront-py) | Python bindings (`pip install infront`) to serve a Python `Scheduler` behind vLLM's Rust frontend. |
 
 ## The contract
 
@@ -90,6 +91,16 @@ cargo run -p infront-vllm --example echo-server
 curl localhost:8000/v1/completions -H 'content-type: application/json' \
   -d '{"model": "echo", "prompt": "hello, infront", "max_tokens": 64}'
 ```
+
+## Python
+
+[`infront-py`](./infront-py) exposes the same `Scheduler` / `RequestLedger`
+contract and `serve` entrypoint to Python (`pip install infront`). The HTTP
+frontend, tokenization, chat templates, and ZMQ bridge run in Rust without the
+GIL; passing a factory runs initialization on the scheduler's own OS thread so
+thread-affine GPU state stays pinned there. See
+[`infront-py/examples/echo_server.py`](./infront-py/examples/echo_server.py)
+for a runnable Python equivalent of `echo-server.rs`.
 
 ## Building
 
