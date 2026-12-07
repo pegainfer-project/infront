@@ -19,6 +19,7 @@ use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::encode_msgpack;
 use vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse;
 use vllm_engine_core_client::protocol::logprobs::MaybeWireLogprobs;
+use vllm_engine_core_client::protocol::msgpack_zero_copy_threshold;
 use vllm_engine_core_client::protocol::output::EngineCoreEvent;
 use vllm_engine_core_client::protocol::output::EngineCoreFinishReason;
 use vllm_engine_core_client::protocol::output::EngineCoreOutput;
@@ -253,7 +254,9 @@ async fn connect_link(
         enable_expert_parallel: false,
         supports_prompt_logprobs: true,
         allow_missing_mm_embeddings: false,
+        is_kv_consumer: false,
         max_mm_embeds_per_request: None,
+        device_type: None,
     };
     info!(
         "local engine {engine_index} KV capacity: {kv_capacity:?} -> \
@@ -305,9 +308,13 @@ async fn output_loop(
     mut output_rx: mpsc::UnboundedReceiver<EngineCoreOutputs>,
     engine_dead: Option<CancellationToken>,
 ) -> Result<()> {
+    let aux_frame_threshold = msgpack_zero_copy_threshold();
     while let Some(outputs) = output_rx.recv().await {
+        let frames = outputs.into_frames(aux_frame_threshold)?;
+        let message = ZmqMessage::try_from(frames)
+            .map_err(|err| anyhow::anyhow!("failed to build local engine output message: {err}"))?;
         output
-            .send(ZmqMessage::from(encode_msgpack(&outputs)?))
+            .send(message)
             .await
             .context("failed to send local engine output")?;
     }
@@ -424,6 +431,7 @@ fn engine_output(
         prompt_token_id_logprobs: None,
         error: None,
         watermarking: None,
+        aux_objects: None,
     }
 }
 

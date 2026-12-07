@@ -17,20 +17,24 @@ use vllm_chat::load_model_backends;
 use vllm_engine_core_client::TransportMode;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 use vllm_server::AccessLogConfig;
+use vllm_server::AdmissionLimits;
 use vllm_server::ApiServerOptions;
 use vllm_server::ChatTemplateContentFormatOption;
-use vllm_server::Config;
 use vllm_server::CoordinatorMode;
 use vllm_server::CorsConfig;
 use vllm_server::CustomHistogramBuckets;
 use vllm_server::DEFAULT_KEEP_ALIVE_TIMEOUT;
 use vllm_server::DEFAULT_LOG_STATS_INTERVAL;
 use vllm_server::DefaultMmLoras;
+use vllm_server::EngineCoreConfig;
 use vllm_server::FingerprintMode;
 use vllm_server::GenerationConfigMode;
 use vllm_server::HttpListenerMode;
+use vllm_server::LlmSource;
 pub use vllm_server::ParserSelection;
 use vllm_server::RendererSelection;
+use vllm_server::Server;
+use vllm_server::ServerConfig;
 use vllm_text::backend::hf::HfOverrides;
 
 mod bridge;
@@ -272,7 +276,51 @@ pub async fn serve(
         }
     };
 
-    let config = Config {
+    let server_config = ServerConfig {
+        model: model_id,
+        revision: None,
+        tokenizer: None,
+        hf_config: None,
+        skip_tokenizer_init: false,
+        hf_token: None,
+        hf_overrides: HfOverrides::default(),
+        generation_config: GenerationConfigMode::Auto,
+        override_generation_config: serde_json::Map::new(),
+        served_model_name: served_model_names,
+        listener_mode: HttpListenerMode::BindTcp { host, port },
+        grpc_listener_mode: None,
+        tool_call_parser,
+        reasoning_parser: ParserSelection::default(),
+        tool_strict_level: None,
+        structured_outputs_backend: StructuredOutputBackend::default(),
+        renderer: RendererSelection::default(),
+        language_model_only: true,
+        chat_template: None,
+        decisions_read_strategy: None,
+        default_chat_template_kwargs: None,
+        reasoning_effort_map: HashMap::new(),
+        trust_request_chat_template: false,
+        exclude_tools_when_tool_choice_none: false,
+        limit_mm_per_prompt: HashMap::new(),
+        mm_processor_kwargs: HashMap::new(),
+        chat_template_content_format: ChatTemplateContentFormatOption::default(),
+        max_logprobs: None,
+        api_server_options: ApiServerOptions {
+            enable_log_requests: true,
+            enable_prompt_tokens_details: true,
+            ..ApiServerOptions::default()
+        },
+        fingerprint_mode: FingerprintMode::default(),
+        cors: CorsConfig::default(),
+        access_log: AccessLogConfig::default(),
+        tls: None,
+        root_path: None,
+        api_keys: Vec::new(),
+        shutdown_timeout: Duration::from_secs(10),
+        keep_alive_on_engine_death: false,
+        keep_alive_timeout: DEFAULT_KEEP_ALIVE_TIMEOUT,
+    };
+    let engine_core_config = EngineCoreConfig {
         transport_mode: TransportMode::Bootstrapped {
             input_listener_fd,
             output_listener_fd,
@@ -286,64 +334,26 @@ pub async fn serve(
             ready_timeout: Duration::from_mins(30),
         },
         coordinator_mode: CoordinatorMode::None,
-        model: model_id,
-        revision: None,
-        tokenizer: None,
-        hf_config: None,
-        skip_tokenizer_init: false,
-        hf_token: None,
-        hf_overrides: HfOverrides::default(),
-        generation_config: GenerationConfigMode::Auto,
-        override_generation_config: serde_json::Map::new(),
-        served_model_name: served_model_names,
-        listener_mode: HttpListenerMode::BindTcp { host, port },
-        tool_call_parser,
-        reasoning_parser: ParserSelection::default(),
-        tool_strict_level: None,
-        structured_outputs_backend: StructuredOutputBackend::default(),
-        renderer: RendererSelection::default(),
-        chat_template: None,
-        default_chat_template_kwargs: None,
-        reasoning_effort_map: HashMap::new(),
-        trust_request_chat_template: false,
-        exclude_tools_when_tool_choice_none: false,
-        limit_mm_per_prompt: HashMap::new(),
-        mm_processor_kwargs: HashMap::new(),
         lora_modules: Vec::new(),
         default_mm_loras: DefaultMmLoras::new(),
-        chat_template_content_format: ChatTemplateContentFormatOption::default(),
-        max_logprobs: None,
-        language_model_only: true,
-        fingerprint_mode: FingerprintMode::default(),
-        cors: CorsConfig::default(),
-        access_log: AccessLogConfig::default(),
-        root_path: None,
-        api_keys: Vec::new(),
-        api_server_options: ApiServerOptions {
-            enable_log_requests: true,
-            enable_prompt_tokens_details: true,
-            ..ApiServerOptions::default()
-        },
+        stream_interval: NonZeroU32::MIN,
+        admission_limits: AdmissionLimits::default(),
         // Upstream ties the scheduler-stats and request-event metric recorders
         // to this flag, and the bridge's stats are what `/metrics` exports; the
         // periodic stats log line comes with it.
         disable_log_stats: false,
-        custom_histogram_buckets: CustomHistogramBuckets::default(),
         log_stats_interval: Some(DEFAULT_LOG_STATS_INTERVAL),
+        custom_histogram_buckets: CustomHistogramBuckets::default(),
         disable_request_id_randomization: false,
-        keep_alive_on_engine_death: false,
-        grpc_listener_mode: None,
         manages_engine: false,
-        shutdown_timeout: Duration::from_secs(10),
-        stream_interval: NonZeroU32::MIN,
-        keep_alive_timeout: DEFAULT_KEEP_ALIVE_TIMEOUT,
         profiler: None,
-        tls: None,
     };
 
-    let result = vllm_server::serve_with_router_extension(config, server_shutdown, move |router| {
-        shaping::shape(router, capabilities, boundary)
-    })
+    let result = Box::pin(
+        Server::new(server_config, LlmSource::EngineCore(engine_core_config))
+            .router_extension(move |router| shaping::shape(router, capabilities, boundary))
+            .serve(server_shutdown),
+    )
     .await;
     // Stop the bridge (no-op if the caller's shutdown already cancelled it),
     // then collect the engine task. If the server failed while the engine is
